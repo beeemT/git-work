@@ -75,7 +75,7 @@ gw co -
 | `gw checkout -` | `gw co -` | Switch to previously visited worktree |
 | `gw checkout -b <branch>` | `gw co -b` | Create a worktree for branch |
 | `gw rm [--force] [--yes] <branch>` | - | Remove worktree + delete branch (fuzzy + confirmation) |
-| `gw sync [--dry-run] [--force]` | `gw s` | Fetch + prune stale worktrees |
+| `gw sync [--dry-run] [--force] [--prune-ignored]` | `gw s` | Fetch + prune stale worktrees |
 | `gw list` | `gw ls` | List worktrees |
 
 ## Global options
@@ -199,17 +199,17 @@ gw rm --force old-branch
 ### `gw sync` / `gw s`
 
 ```bash
-gw sync [--dry-run] [--force]
+gw sync [--dry-run] [--force] [--prune-ignored]
 ```
 
 Behavior:
 
 - Runs `git fetch --all --prune`
-- Removes local worktrees whose tracking remote branch no longer exists
-- Never prunes HEAD branch
-- Refuses to prune branches not merged into the HEAD branch unless `--force` is set, including during `--dry-run`
-- `--dry-run` previews removals
-- `--force` force-removes stale worktrees/branches
+- Removes local worktrees whose tracking remote branch no longer exists.
+- Warns and skips protected worktrees individually. Never prunes the HEAD worktree, the worktree containing the current directory, or worktrees with local changes or non-ignored untracked files.
+- `--dry-run` previews removals and skips without updating local refs or deleting files.
+- `--prune-ignored` allows removal of worktrees containing ignored files. Those files are deleted with the worktree.
+- `--force` allows deletion of branch tips not merged into local HEAD, including squash-merged branches. It can discard unmerged commits and does not bypass worktree protection.
 
 ### `gw list` / `gw ls`
 

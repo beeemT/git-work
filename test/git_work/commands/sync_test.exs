@@ -1,6 +1,8 @@
 defmodule GitWork.Commands.SyncTest do
   use ExUnit.Case
 
+  import ExUnit.CaptureIO
+
   alias GitWork.Commands.{Sync, Checkout}
 
   setup do
@@ -70,27 +72,140 @@ defmodule GitWork.Commands.SyncTest do
     assert File.dir?(Path.join(project, "feature-dry"))
   end
 
-  test "refuses to prune a stale unmerged worktree", %{tmp: tmp} do
-    project = GitWork.TestHelper.create_gw_project(tmp)
-    origin = Path.join(tmp, "origin.git")
+  test "skips protected stale worktrees while pruning eligible siblings", %{tmp: tmp} do
+    branches = ["clean", "unmerged", "ignored", "dirty"]
+    {project, bare} = stale_worktrees(tmp, branches, ["clean", "ignored", "dirty"])
 
-    GitWork.TestHelper.create_remote_branch(origin, "feature-unmerged")
-    System.cmd("git", ["fetch", "--all"], cd: Path.join(project, ".bare"))
+    File.write!(Path.join(bare, "info/exclude"), "cache.bin\n")
+    File.write!(Path.join(project, "ignored/cache.bin"), "keep me\n")
+    tracked = Path.join(project, "dirty/README.md")
+    original = File.read!(tracked)
+    File.write!(tracked, "modified\n")
 
-    File.cd!(Path.join(project, "main"))
-    {:ok, _} = Checkout.run(["-b", "feature-unmerged"], :text)
-    File.cd!(Path.join(project, "main"))
+    preview =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--dry-run"], :text)
+      end)
 
-    GitWork.TestHelper.delete_remote_branch(origin, "feature-unmerged")
+    assert_skip(preview, "unmerged", "not merged into HEAD")
+    assert_skip(preview, "ignored", "ignored files")
+    assert_skip(preview, "dirty", "staged, unstaged, or untracked changes")
+    assert preview =~ "would prune:"
+    [_, candidates] = String.split(preview, "would prune:", parts: 2)
+    candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
+    assert Enum.any?(candidate_lines, &String.contains?(&1, "clean"))
+    refute Enum.any?(candidate_lines, &String.contains?(&1, "unmerged"))
+    refute Enum.any?(candidate_lines, &String.contains?(&1, "ignored"))
+    refute Enum.any?(candidate_lines, &String.contains?(&1, "dirty"))
 
-    assert {:error, message} = Sync.run([], :text)
-    assert message =~ "refusing to prune unmerged branches"
-    assert File.dir?(Path.join(project, "feature-unmerged"))
+    for branch <- branches do
+      assert File.dir?(Path.join(project, branch))
+      assert_branch(bare, branch, true)
+    end
 
-    {branches, 0} =
-      System.cmd("git", ["branch", "--format=%(refname:short)"], cd: Path.join(project, ".bare"))
+    assert File.read!(Path.join(project, "ignored/cache.bin")) == "keep me\n"
+    assert File.read!(tracked) == "modified\n"
 
-    assert "feature-unmerged" in String.split(branches, "\n", trim: true)
+    force_preview =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--dry-run", "--force"], :text)
+      end)
+
+    assert_skip(force_preview, "ignored", "ignored files")
+    assert_skip(force_preview, "dirty", "staged, unstaged, or untracked changes")
+    [_, force_candidates] = String.split(force_preview, "would prune:", parts: 2)
+
+    assert Enum.any?(String.split(force_candidates, "\n"), fn line ->
+             String.contains?(line, "unmerged") and String.contains?(line, " -> ")
+           end)
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run([], :text)
+      end)
+
+    assert_skip(warnings, "unmerged", "not merged into HEAD")
+    assert_skip(warnings, "ignored", "ignored files")
+    assert_skip(warnings, "dirty", "staged, unstaged, or untracked changes")
+    refute File.exists?(Path.join(project, "clean"))
+    assert_branch(bare, "clean", false)
+
+    for branch <- ["unmerged", "ignored", "dirty"] do
+      assert File.dir?(Path.join(project, branch))
+      assert_branch(bare, branch, true)
+    end
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "unmerged", "not merged into HEAD")
+    assert_skip(warnings, "dirty", "staged, unstaged, or untracked changes")
+
+    for branch <- ["clean", "ignored"] do
+      refute File.exists?(Path.join(project, branch))
+      assert_branch(bare, branch, false)
+    end
+
+    for branch <- ["unmerged", "dirty"] do
+      assert File.dir?(Path.join(project, branch))
+      assert_branch(bare, branch, true)
+    end
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--force"], :text)
+      end)
+
+    assert_skip(warnings, "dirty", "staged, unstaged, or untracked changes")
+    refute File.exists?(Path.join(project, "unmerged"))
+    assert_branch(bare, "unmerged", false)
+
+    assert File.read!(tracked) == "modified\n"
+    File.write!(tracked, original)
+    untracked = Path.join(project, "dirty/untracked-user-work")
+    File.write!(untracked, "untracked\n")
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--force", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "dirty", "staged, unstaged, or untracked changes")
+    assert File.read!(untracked) == "untracked\n"
+    assert_branch(bare, "dirty", true)
+  end
+
+  test "skips current, locked, and missing worktrees without blocking a clean sibling", %{
+    tmp: tmp
+  } do
+    branches = ["current", "locked", "missing", "eligible"]
+    {project, bare} = stale_worktrees(tmp, branches, branches)
+
+    {_, 0} = System.cmd("git", ["worktree", "lock", Path.join(project, "locked")], cd: bare)
+    File.rm_rf!(Path.join(project, "missing"))
+    File.mkdir_p!(Path.join(project, "current/nested"))
+    File.cd!(Path.join(project, "current/nested"))
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--force", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "current", "current directory")
+    assert_skip(warnings, "locked", "locked")
+    assert_skip(warnings, "missing", "does not exist")
+    assert File.dir?(Path.join(project, "current"))
+    assert File.dir?(Path.join(project, "locked"))
+    refute File.exists?(Path.join(project, "missing"))
+    refute File.exists?(Path.join(project, "eligible"))
+
+    for branch <- ["current", "locked", "missing"] do
+      assert_branch(bare, branch, true)
+    end
+
+    assert_branch(bare, "eligible", false)
   end
 
   test "keeps HEAD worktree when its remote and a same-name tag are gone", %{tmp: tmp} do
@@ -153,5 +268,59 @@ defmodule GitWork.Commands.SyncTest do
     # Sync should never touch main
     assert {:ok, _} = Sync.run([], :text)
     assert File.dir?(Path.join(project, "main"))
+  end
+
+  defp stale_worktrees(tmp, branches, merged) do
+    project = GitWork.TestHelper.create_gw_project(tmp)
+    origin = Path.join(tmp, "origin.git")
+    bare = Path.join(project, ".bare")
+    main = Path.join(project, "main")
+
+    for branch <- branches do
+      GitWork.TestHelper.create_remote_branch(origin, branch)
+    end
+
+    {_, 0} = System.cmd("git", ["fetch", "--all"], cd: bare)
+    File.cd!(main)
+
+    for branch <- branches do
+      assert {:ok, _} = Checkout.run(["-b", branch], :text)
+    end
+
+    for branch <- merged do
+      {_, 0} =
+        System.cmd(
+          "git",
+          [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@test.com",
+            "merge",
+            "--no-edit",
+            branch
+          ],
+          cd: main
+        )
+    end
+
+    for branch <- branches do
+      GitWork.TestHelper.delete_remote_branch(origin, branch)
+    end
+
+    {project, bare}
+  end
+
+  defp assert_skip(output, branch, reason) do
+    assert Enum.any?(String.split(output, "\n"), fn line ->
+             String.contains?(line, "skipping '#{branch}'") and String.contains?(line, reason)
+           end)
+  end
+
+  defp assert_branch(bare, branch, exists?) do
+    {_, status} =
+      System.cmd("git", ["show-ref", "--verify", "--quiet", "refs/heads/#{branch}"], cd: bare)
+
+    assert status == if(exists?, do: 0, else: 1)
   end
 end

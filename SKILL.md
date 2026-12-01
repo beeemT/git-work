@@ -92,9 +92,11 @@ Removes the worktree directory and runs `git branch -d` (or `-D` with `--force`)
 gw sync                # fetch --all --prune, then remove stale local worktrees
 gw sync --dry-run      # preview what would be pruned
 gw sync --force        # force-delete branches with unmerged changes
+gw sync --prune-ignored # allow deletion of ignored files with stale worktrees
 ```
 
-HEAD branch is never pruned.
+Sync warns and skips protected worktrees individually. It never removes the HEAD
+worktree or a worktree with tracked changes or non-ignored untracked files.
 
 ### List worktrees
 
