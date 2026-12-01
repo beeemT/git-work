@@ -240,6 +240,129 @@ defmodule GitWork.Commands.SyncTest do
     assert {" M README.md\n", 0} = System.cmd("git", ["status", "--porcelain"], cd: nested)
   end
 
+  test "preserves an external checkout hidden inside a tracked directory", %{tmp: tmp} do
+    branches = ["a-outer", "z-eligible"]
+    {project, bare} = stale_worktrees(tmp, branches, branches)
+    outer = Path.join(project, "a-outer")
+    nested = Path.join(outer, "tracked-directory")
+    nested_file = Path.join(nested, "README.md")
+    external = GitWork.TestHelper.create_normal_repo(tmp)
+    tracked_content = "outer tracked bytes and nested user work\n"
+
+    File.mkdir_p!(nested)
+    File.write!(nested_file, tracked_content)
+    File.cp!(Path.join(external, "src.ex"), Path.join(nested, "src.ex"))
+    {_, 0} = System.cmd("git", ["add", "tracked-directory"], cd: outer)
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@test.com",
+          "commit",
+          "-m",
+          "track nested file"
+        ],
+        cd: outer
+      )
+
+    File.rename!(nested, Path.join(tmp, "saved-tracked-directory"))
+
+    {_, 0} =
+      System.cmd("git", ["worktree", "add", "-b", "external-tracked", nested, "main"],
+        cd: external
+      )
+
+    {nested_head, 0} = System.cmd("git", ["show", "HEAD:README.md"], cd: nested)
+    refute nested_head == tracked_content
+    File.write!(nested_file, tracked_content)
+    nested_git = Path.join(nested, ".git")
+    git_file = File.read!(nested_git)
+
+    File.write!(Path.join(bare, "info/exclude"), "cache.bin\n")
+    File.write!(Path.join(outer, "cache.bin"), "unrelated cache\n")
+
+    assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: outer)
+
+    assert {"!! cache.bin\0", 0} =
+             System.cmd(
+               "git",
+               ["status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "-z"],
+               cd: outer
+             )
+
+    assert {" M README.md\n", 0} = System.cmd("git", ["status", "--porcelain"], cd: nested)
+    {outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+
+    preview =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--dry-run", "--force", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(preview, "a-outer", "nested Git repository or worktree")
+    [_, candidates] = String.split(preview, "would prune:", parts: 2)
+    candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
+    assert length(candidate_lines) == 1
+    assert hd(candidate_lines) =~ "z-eligible"
+    assert File.dir?(Path.join(project, "z-eligible"))
+    assert_branch(bare, "z-eligible", true)
+    assert File.read!(nested_git) == git_file
+    assert File.read!(nested_file) == tracked_content
+    assert {^outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--force", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "a-outer", "nested Git repository or worktree")
+    refute File.exists?(Path.join(project, "z-eligible"))
+    assert_branch(bare, "z-eligible", false)
+    assert File.dir?(outer)
+    assert File.read!(nested_git) == git_file
+    assert File.read!(nested_file) == tracked_content
+    assert {^outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+    assert {" M README.md\n", 0} = System.cmd("git", ["status", "--porcelain"], cd: nested)
+  end
+
+  @tag skip: :os.type() != {:unix, :linux}
+  test "preserves a worktree containing an opaque raw filename", %{tmp: tmp} do
+    branches = ["a-opaque", "z-eligible"]
+    {project, bare} = stale_worktrees(tmp, branches, branches)
+    outer = Path.join(project, "a-opaque")
+    raw_file = Path.join(outer, <<"opaque-", 255>>)
+    File.write!(Path.join(bare, "info/exclude"), "opaque-*\n")
+    File.write!(raw_file, "user data\n")
+
+    preview =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--dry-run", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(preview, "a-opaque", "raw filename")
+    [_, candidates] = String.split(preview, "would prune:", parts: 2)
+    candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
+    assert length(candidate_lines) == 1
+    assert hd(candidate_lines) =~ "z-eligible"
+    assert File.read!(raw_file) == "user data\n"
+    assert_branch(bare, "a-opaque", true)
+    assert_branch(bare, "z-eligible", true)
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "a-opaque", "raw filename")
+    assert File.read!(raw_file) == "user data\n"
+    assert_branch(bare, "a-opaque", true)
+    refute File.exists?(Path.join(project, "z-eligible"))
+    assert_branch(bare, "z-eligible", false)
+  end
+
   test "preserves nested worktrees and populated submodules", %{tmp: tmp} do
     branches = ["a-outer", "b-submodule", "c-old-submodule", "z-eligible"]
     {project, bare} = stale_worktrees(tmp, branches, branches)

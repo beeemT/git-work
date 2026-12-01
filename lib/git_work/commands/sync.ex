@@ -604,8 +604,12 @@ defmodule GitWork.Commands.Sync do
           {:skip, "branch is not merged into HEAD; use --force to bypass branch merge protection"}
 
         true ->
-          with :ok <- check_worktree_status(candidate, prune_ignored?) do
-            check_submodule_protection(candidate)
+          with :ok <- check_worktree_status(candidate, prune_ignored?),
+               :ok <- check_submodule_protection(candidate) do
+            case scan_nested_directories(candidate.path) do
+              nil -> :ok
+              reason -> {:skip, reason}
+            end
           end
       end
     else
@@ -615,12 +619,13 @@ defmodule GitWork.Commands.Sync do
   end
 
   defp check_worktree_status(candidate, prune_ignored?) do
+    ignored = if prune_ignored?, do: "--ignored=no", else: "--ignored=matching"
+
     args = [
       "status",
       "--porcelain=v1",
-      "-z",
       "--untracked-files=all",
-      "--ignored=matching",
+      ignored,
       "--ignore-submodules=none"
     ]
 
@@ -628,87 +633,46 @@ defmodule GitWork.Commands.Sync do
       {:ok, ""} ->
         :ok
 
-      {:ok, changes} when prune_ignored? ->
-        check_ignored_paths(candidate.path, changes)
-
       {:ok, _changes} ->
-        {:skip, "worktree has staged, unstaged, or untracked changes or ignored files"}
+        reason = "worktree has staged, unstaged, or untracked changes"
+        {:skip, if(prune_ignored?, do: reason, else: reason <> " or ignored files")}
 
       {:error, msg} ->
         {:error, git_error("failed to inspect worktree '#{candidate.branch}'", msg)}
     end
   end
 
-  defp check_ignored_paths(worktree_path, changes) do
-    records = :binary.split(changes, <<0>>, [:global, :trim])
-
-    if Enum.all?(records, &match?(<<"!! ", _::binary>>, &1)) do
-      scan_ignored_paths(records, worktree_path)
-    else
-      {:skip, "worktree has staged, unstaged, or untracked changes"}
+  # Git omits nested .git entries from status, even under tracked paths. Check
+  # the filesystem independently before allowing recursive worktree removal.
+  defp scan_nested_directories(path) do
+    case :file.list_dir_all(path) do
+      {:ok, entries} -> Enum.find_value(entries, &nested_directory_protection(path, &1))
+      {:error, reason} -> "cannot inspect worktree directory '#{path}': #{reason}"
     end
   end
 
-  defp scan_ignored_paths(records, worktree_path) do
-    records
-    |> Enum.reduce_while({:ok, MapSet.new([worktree_path])}, fn
-      <<"!! ", ignored::binary>>, {:ok, seen} ->
-        path = Path.join(worktree_path, ignored)
+  defp nested_directory_protection(_parent, ~c".git"), do: nil
 
-        with {:ok, seen} <- check_ignored_ancestors(Path.dirname(path), seen),
-             nil <- ignored_directory_protection(path, String.ends_with?(ignored, "/")) do
-          {:cont, {:ok, seen}}
-        else
-          {:skip, _} = skip -> {:halt, skip}
-          reason -> {:halt, {:skip, reason}}
-        end
-    end)
-    |> case do
-      {:ok, _seen} -> :ok
-      {:skip, _} = skip -> skip
-    end
+  defp nested_directory_protection(parent, name) when is_binary(name) do
+    "cannot safely inspect '#{parent}': raw filename"
   end
 
-  # Git can report individual ignored files in a directory that is not
-  # itself ignored. In that case also protect the directories above them.
-  defp check_ignored_ancestors(path, seen) do
-    if MapSet.member?(seen, path) do
-      {:ok, seen}
-    else
-      case git_metadata_protection(path) do
-        nil -> check_ignored_ancestors(Path.dirname(path), MapSet.put(seen, path))
-        reason -> {:skip, reason}
-      end
-    end
-  end
+  defp nested_directory_protection(parent, name) do
+    path = :filename.join(parent, name)
 
-  defp ignored_directory_protection(_path, false), do: nil
-  defp ignored_directory_protection(path, true), do: ignored_repository_protection(path)
-
-  defp ignored_repository_protection(path) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :directory}} ->
-        with nil <- git_metadata_protection(path),
-             {:ok, entries} <- File.ls(path) do
-          Enum.find_value(entries, &ignored_repository_protection(Path.join(path, &1)))
-        else
-          {:error, reason} -> "cannot inspect ignored directory '#{path}': #{reason}"
-          reason -> reason
+        case File.lstat(Path.join(path, ".git")) do
+          {:ok, _} -> "worktree contains a nested Git repository or worktree"
+          {:error, :enoent} -> scan_nested_directories(path)
+          {:error, reason} -> "cannot inspect Git metadata in '#{path}': #{reason}"
         end
 
       {:ok, _} ->
         nil
 
       {:error, reason} ->
-        "cannot inspect ignored path '#{path}': #{reason}"
-    end
-  end
-
-  defp git_metadata_protection(path) do
-    case File.lstat(Path.join(path, ".git")) do
-      {:ok, _} -> "ignored content overlaps a nested Git repository or worktree"
-      {:error, :enoent} -> nil
-      {:error, reason} -> "cannot inspect Git metadata in '#{path}': #{reason}"
+        "cannot inspect worktree path '#{path}': #{reason}"
     end
   end
 
