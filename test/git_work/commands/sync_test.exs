@@ -328,7 +328,7 @@ defmodule GitWork.Commands.SyncTest do
     assert {" M README.md\n", 0} = System.cmd("git", ["status", "--porcelain"], cd: nested)
   end
 
-  @tag skip: :os.type() != {:unix, :linux}
+  @tag skip: :os.type() != {:unix, :linux} or :file.native_name_encoding() != :utf8
   test "preserves a worktree containing an opaque raw filename", %{tmp: tmp} do
     branches = ["a-opaque", "z-eligible"]
     {project, bare} = stale_worktrees(tmp, branches, branches)
