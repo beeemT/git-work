@@ -180,13 +180,15 @@ defmodule GitWork.Commands.SyncTest do
   end
 
   test "preserves nested linked and bare repositories under an ignored directory", %{tmp: tmp} do
-    branches = ["a-outer", "b-bare", "z-eligible"]
+    branches = ["a-outer", "b-bare", "c-fifo", "z-eligible"]
     {project, bare} = stale_worktrees(tmp, branches, branches)
     outer = Path.join(project, "a-outer")
     nested = Path.join(outer, "ignored-container/nested")
     external = GitWork.TestHelper.create_normal_repo(tmp)
     bare_checkout = Path.join(project, "b-bare")
     nested_bare = Path.join(bare_checkout, "ignored-container/local.git")
+    fifo = Path.join(project, "c-fifo/ignored-container/HEAD")
+    eligible = Path.join(project, "z-eligible")
 
     File.write!(Path.join(bare, "info/exclude"), "ignored-container/\n")
     File.mkdir_p!(Path.dirname(nested))
@@ -207,6 +209,9 @@ defmodule GitWork.Commands.SyncTest do
     {_, 0} = System.cmd("git", ["clone", "--bare", external, nested_bare])
     {nested_bare_oid, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: nested_bare)
 
+    File.mkdir_p!(Path.dirname(fifo))
+    {_, 0} = System.cmd("mkfifo", [fifo])
+
     assert {_, 0} =
              System.cmd("git", ["check-ignore", "-q", "ignored-container/nested/README.md"],
                cd: outer
@@ -215,6 +220,8 @@ defmodule GitWork.Commands.SyncTest do
     assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: outer)
     assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: bare_checkout)
     {outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+    outer_git = Path.join(outer, ".git")
+    outer_pointer = File.read!(outer_git)
 
     preview =
       capture_io(:stderr, fn ->
@@ -223,11 +230,12 @@ defmodule GitWork.Commands.SyncTest do
 
     assert_skip(preview, "a-outer", "nested Git repository or worktree")
     assert_skip(preview, "b-bare", "nested bare Git repository")
+    assert_skip(preview, "c-fifo", "HEAD is not a regular file or symlink")
     [_, candidates] = String.split(preview, "would prune:", parts: 2)
     candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
     assert length(candidate_lines) == 1
     assert hd(candidate_lines) =~ "z-eligible"
-    assert File.dir?(Path.join(project, "z-eligible"))
+    assert File.dir?(eligible)
     assert_branch(bare, "z-eligible", true)
     assert File.regular?(nested_git)
     assert File.read!(nested_git) == git_file
@@ -241,7 +249,8 @@ defmodule GitWork.Commands.SyncTest do
 
     assert_skip(warnings, "a-outer", "nested Git repository or worktree")
     assert_skip(warnings, "b-bare", "nested bare Git repository")
-    refute File.exists?(Path.join(project, "z-eligible"))
+    assert_skip(warnings, "c-fifo", "HEAD is not a regular file or symlink")
+    refute File.exists?(eligible)
     assert_branch(bare, "z-eligible", false)
     assert File.dir?(outer)
     assert File.regular?(nested_git)
@@ -251,6 +260,13 @@ defmodule GitWork.Commands.SyncTest do
     assert {" M README.md\n", 0} = System.cmd("git", ["status", "--porcelain"], cd: nested)
     assert_branch(bare, "b-bare", true)
     assert {^nested_bare_oid, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: nested_bare)
+    assert_branch(bare, "c-fifo", true)
+    assert {:ok, %File.Stat{type: :other}} = File.lstat(fifo)
+    assert File.read!(outer_git) == outer_pointer
+
+    {registrations, 0} = System.cmd("git", ["worktree", "list", "--porcelain", "-z"], cd: bare)
+    assert registrations =~ "worktree #{outer}\0"
+    refute registrations =~ "worktree #{eligible}\0"
   end
 
   test "preserves an external checkout hidden inside a tracked directory", %{tmp: tmp} do

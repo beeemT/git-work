@@ -657,11 +657,14 @@ defmodule GitWork.Commands.Sync do
 
   defp bare_repository_protection(path) do
     case File.lstat(Path.join(path, "HEAD")) do
-      {:ok, _} ->
+      {:ok, %File.Stat{type: type}} when type in [:regular, :symlink] ->
         case Git.cmd(["rev-parse", "--resolve-git-dir", path]) do
           {:ok, _} -> "worktree contains a nested bare Git repository"
           {:error, _} -> nil
         end
+
+      {:ok, _} ->
+        "cannot inspect Git metadata in '#{path}': HEAD is not a regular file or symlink"
 
       {:error, :enoent} ->
         nil
