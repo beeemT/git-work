@@ -177,6 +177,69 @@ defmodule GitWork.Commands.SyncTest do
     assert_branch(bare, "dirty", true)
   end
 
+  test "preserves an external linked worktree under an ignored directory", %{tmp: tmp} do
+    branches = ["a-outer", "z-eligible"]
+    {project, bare} = stale_worktrees(tmp, branches, branches)
+    outer = Path.join(project, "a-outer")
+    nested = Path.join(outer, "ignored-container/nested")
+    external = GitWork.TestHelper.create_normal_repo(tmp)
+
+    File.write!(Path.join(bare, "info/exclude"), "ignored-container/\n")
+    File.mkdir_p!(Path.dirname(nested))
+
+    {_, 0} =
+      System.cmd("git", ["worktree", "add", "-b", "external-linked", nested, "main"],
+        cd: external
+      )
+
+    nested_git = Path.join(nested, ".git")
+    nested_file = Path.join(nested, "README.md")
+    assert File.regular?(nested_git)
+    git_file = File.read!(nested_git)
+    assert git_file =~ "gitdir: "
+    File.write!(nested_file, "external user work\n")
+
+    assert {_, 0} =
+             System.cmd("git", ["check-ignore", "-q", "ignored-container/nested/README.md"],
+               cd: outer
+             )
+
+    assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: outer)
+    {outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+
+    preview =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--dry-run", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(preview, "a-outer", "nested Git repository or worktree")
+    [_, candidates] = String.split(preview, "would prune:", parts: 2)
+    candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
+    assert length(candidate_lines) == 1
+    assert hd(candidate_lines) =~ "z-eligible"
+    assert File.dir?(Path.join(project, "z-eligible"))
+    assert_branch(bare, "z-eligible", true)
+    assert File.regular?(nested_git)
+    assert File.read!(nested_git) == git_file
+    assert File.read!(nested_file) == "external user work\n"
+    assert {^outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "a-outer", "nested Git repository or worktree")
+    refute File.exists?(Path.join(project, "z-eligible"))
+    assert_branch(bare, "z-eligible", false)
+    assert File.dir?(outer)
+    assert File.regular?(nested_git)
+    assert File.read!(nested_git) == git_file
+    assert File.read!(nested_file) == "external user work\n"
+    assert {^outer_oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/a-outer"], cd: bare)
+    assert {" M README.md\n", 0} = System.cmd("git", ["status", "--porcelain"], cd: nested)
+  end
+
   test "preserves nested worktrees and populated submodules", %{tmp: tmp} do
     branches = ["a-outer", "b-submodule", "c-old-submodule", "z-eligible"]
     {project, bare} = stale_worktrees(tmp, branches, branches)

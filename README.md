@@ -208,7 +208,7 @@ Behavior:
 - Removes local worktrees whose tracking remote branch no longer exists.
 - Warns and skips protected worktrees individually. Never prunes the HEAD worktree or the worktree containing the current directory. Also skips locked or missing checkouts, checkouts containing another registered worktree or an initialized submodule, and checkouts with tracked changes or non-ignored untracked files.
 - `--dry-run` previews removals and skips without updating local refs or deleting files.
-- `--prune-ignored` allows removal of worktrees containing ignored files. Those files are deleted with the worktree.
+- `--prune-ignored` allows deletion of ignored files with a worktree. It still protects nested Git repositories and worktrees hidden by ignore rules.
 - `--force` allows deletion of branch tips not merged into local HEAD, including squash-merged branches. It can discard unmerged commits and does not bypass worktree protection.
 
 ### `gw list` / `gw ls`
