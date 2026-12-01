@@ -64,7 +64,7 @@ defmodule GitWork.Commands.Sync do
              eligible_worktrees(worktrees, root, head_branch)
            ),
          {:ok, stale} <- stale_worktrees(bare_dir, tracked_worktrees, opts.dry_run?),
-         {:ok, candidates} <- prunable_worktrees(bare_dir, stale, opts) do
+         {:ok, candidates} <- prunable_worktrees(bare_dir, stale, worktrees, root, opts) do
       finish_sync(bare_dir, candidates, opts)
     end
   end
@@ -521,15 +521,16 @@ defmodule GitWork.Commands.Sync do
     end)
   end
 
-  defp prunable_worktrees(_bare_dir, [], _opts), do: {:ok, []}
+  defp prunable_worktrees(_bare_dir, [], _worktrees, _root, _opts), do: {:ok, []}
 
-  defp prunable_worktrees(bare_dir, stale, opts) do
+  defp prunable_worktrees(bare_dir, stale, worktrees, root, opts) do
     with {:ok, merged} <- merged_refs(bare_dir, opts.force?) do
       cwd = File.cwd!()
+      parents = registered_worktree_parents(worktrees, root)
 
       stale
       |> Enum.reduce_while({:ok, []}, fn candidate, {:ok, prunable} ->
-        case check_prune_candidate(candidate, cwd, merged, opts.prune_ignored?) do
+        case check_prune_candidate(candidate, cwd, merged, parents, opts.prune_ignored?) do
           :ok ->
             {:cont, {:ok, [candidate | prunable]}}
 
@@ -548,10 +549,24 @@ defmodule GitWork.Commands.Sync do
     end
   end
 
-  defp check_prune_candidate(candidate, cwd, merged, prune_ignored?) do
+  # Prune candidates are direct children of root. Protect any containing a
+  # nested registration, even when the nested path is ignored by Git.
+  defp registered_worktree_parents(worktrees, root) do
+    for worktree <- worktrees,
+        relative = Path.relative_to(Path.expand(worktree.path), root),
+        Path.type(relative) == :relative,
+        [parent, _child | _] <- [Path.split(relative)],
+        into: MapSet.new(),
+        do: Path.join(root, parent)
+  end
+
+  defp check_prune_candidate(candidate, cwd, merged, parents, prune_ignored?) do
     cond do
       path_contains?(candidate.path, cwd) ->
         {:skip, "the current directory is inside this worktree"}
+
+      MapSet.member?(parents, Path.expand(candidate.path)) ->
+        {:skip, "worktree contains another registered worktree"}
 
       candidate.locked? ->
         {:skip, "worktree is locked"}
@@ -566,7 +581,9 @@ defmodule GitWork.Commands.Sync do
         {:skip, "branch is not merged into HEAD; use --force to bypass branch merge protection"}
 
       true ->
-        check_worktree_status(candidate, prune_ignored?)
+        with :ok <- check_worktree_status(candidate, prune_ignored?) do
+          check_submodule_protection(candidate)
+        end
     end
   end
 
@@ -599,6 +616,26 @@ defmodule GitWork.Commands.Sync do
 
       {:error, msg} ->
         {:error, git_error("failed to inspect worktree '#{candidate.branch}'", msg)}
+    end
+  end
+
+  # Unforced `git worktree remove` also refuses populated submodules, even
+  # when `git status` is clean. Apply the same protection in the dry run.
+  defp check_submodule_protection(candidate) do
+    with {:ok, modules} <- Git.cmd(["rev-parse", "--git-path", "modules"], cd: candidate.path),
+         false <- File.dir?(Path.expand(modules, candidate.path)),
+         {:ok, status} <- Git.cmd(["submodule", "status"], cd: candidate.path) do
+      if status |> String.split("\n", trim: true) |> Enum.all?(&String.starts_with?(&1, "-")) do
+        :ok
+      else
+        {:skip, "worktree has initialized submodules"}
+      end
+    else
+      true ->
+        {:skip, "worktree has submodule metadata"}
+
+      {:error, msg} ->
+        {:error, git_error("failed to inspect submodules in '#{candidate.branch}'", msg)}
     end
   end
 

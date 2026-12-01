@@ -177,6 +177,99 @@ defmodule GitWork.Commands.SyncTest do
     assert_branch(bare, "dirty", true)
   end
 
+  test "preserves nested worktrees and populated submodules", %{tmp: tmp} do
+    branches = ["a-outer", "b-submodule", "z-eligible"]
+    {project, bare} = stale_worktrees(tmp, branches, branches)
+    outer = Path.join(project, "a-outer")
+    nested = Path.join(outer, "ignored-container/nested")
+    submodule_checkout = Path.join(project, "b-submodule")
+    submodule = Path.join(submodule_checkout, "dependency")
+
+    File.write!(Path.join(bare, "info/exclude"), "ignored-container/\n")
+    File.mkdir_p!(Path.dirname(nested))
+    {_, 0} = System.cmd("git", ["worktree", "add", "-b", "nested", nested, "main"], cd: bare)
+    {_, 0} = System.cmd("git", ["worktree", "lock", nested], cd: bare)
+    File.write!(Path.join(nested, "README.md"), "nested user work\n")
+
+    dependency_repo = GitWork.TestHelper.create_normal_repo(tmp)
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        ["-c", "protocol.file.allow=always", "submodule", "add", dependency_repo, "dependency"],
+        cd: submodule_checkout
+      )
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@test.com",
+          "commit",
+          "-m",
+          "add submodule"
+        ],
+        cd: submodule_checkout
+      )
+
+    assert File.read!(Path.join(submodule, "README.md")) == "# Test\n"
+    assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: outer)
+    assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: submodule_checkout)
+
+    protected_refs =
+      for branch <- ["a-outer", "b-submodule", "nested"], into: %{} do
+        {oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/#{branch}"], cd: bare)
+        {branch, oid}
+      end
+
+    preview =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--dry-run", "--force", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(preview, "a-outer", "another registered worktree")
+    assert_skip(preview, "b-submodule", "submodule")
+    [_, candidates] = String.split(preview, "would prune:", parts: 2)
+    candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
+    assert length(candidate_lines) == 1
+    assert hd(candidate_lines) =~ "z-eligible"
+
+    for branch <- branches do
+      assert File.dir?(Path.join(project, branch))
+      assert_branch(bare, branch, true)
+    end
+
+    assert File.read!(Path.join(nested, "README.md")) == "nested user work\n"
+    assert File.read!(Path.join(submodule, "README.md")) == "# Test\n"
+
+    warnings =
+      capture_io(:stderr, fn ->
+        assert {:ok, _} = Sync.run(["--force", "--prune-ignored"], :text)
+      end)
+
+    assert_skip(warnings, "a-outer", "another registered worktree")
+    assert_skip(warnings, "b-submodule", "submodule")
+    assert File.dir?(outer)
+    assert File.read!(Path.join(nested, "README.md")) == "nested user work\n"
+    assert File.read!(Path.join(submodule, "README.md")) == "# Test\n"
+    refute File.exists?(Path.join(project, "z-eligible"))
+    assert_branch(bare, "z-eligible", false)
+
+    for {branch, oid} <- protected_refs do
+      assert {^oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/#{branch}"], cd: bare)
+    end
+
+    {registered, 0} = System.cmd("git", ["worktree", "list", "--porcelain"], cd: bare)
+
+    assert Enum.any?(String.split(registered, "\n\n"), fn entry ->
+             String.contains?(entry, "worktree #{nested}\n") and
+               String.contains?(entry, "\nlocked")
+           end)
+  end
+
   test "skips current, locked, and missing worktrees without blocking a clean sibling", %{
     tmp: tmp
   } do
