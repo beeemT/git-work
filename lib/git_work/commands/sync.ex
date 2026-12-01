@@ -525,12 +525,11 @@ defmodule GitWork.Commands.Sync do
 
   defp prunable_worktrees(bare_dir, stale, worktrees, root, opts) do
     with {:ok, merged} <- merged_refs(bare_dir, opts.force?) do
-      cwd = File.cwd!()
-      parents = registered_worktree_parents(worktrees, root)
+      protected = protected_directories(worktrees, root)
 
       stale
       |> Enum.reduce_while({:ok, []}, fn candidate, {:ok, prunable} ->
-        case check_prune_candidate(candidate, cwd, merged, parents, opts.prune_ignored?) do
+        case check_prune_candidate(candidate, protected, merged, opts.prune_ignored?) do
           :ok ->
             {:cont, {:ok, [candidate | prunable]}}
 
@@ -549,50 +548,70 @@ defmodule GitWork.Commands.Sync do
     end
   end
 
-  # Prune candidates are direct children of root. Protect any containing a
-  # nested registration, even when the nested path is ignored by Git.
-  defp registered_worktree_parents(worktrees, root) do
-    for worktree <- worktrees,
-        relative = Path.relative_to(Path.expand(worktree.path), root),
-        Path.type(relative) == :relative,
-        [parent, _child | _] <- [Path.split(relative)],
-        into: MapSet.new(),
-        do: Path.join(root, parent)
+  # Git can record different spellings of the same directory on a
+  # case-insensitive filesystem. Compare the directories, not their names.
+  defp protected_directories(worktrees, root) do
+    initial = {MapSet.new([root]), MapSet.new()}
+    {_, current} = collect_directory_ancestors(File.cwd!(), initial)
+
+    {_, registered_parents} =
+      Enum.reduce(worktrees, initial, fn worktree, acc ->
+        collect_directory_ancestors(Path.dirname(worktree.path), acc)
+      end)
+
+    %{current: current, registered_parents: registered_parents}
   end
 
-  defp check_prune_candidate(candidate, cwd, merged, parents, prune_ignored?) do
-    cond do
-      path_contains?(candidate.path, cwd) ->
-        {:skip, "the current directory is inside this worktree"}
+  defp collect_directory_ancestors(path, {seen, directories} = acc) do
+    if MapSet.member?(seen, path) do
+      acc
+    else
+      directories =
+        case File.stat(path) do
+          {:ok, %File.Stat{type: :directory} = directory} ->
+            MapSet.put(directories, directory_id(directory))
 
-      MapSet.member?(parents, Path.expand(candidate.path)) ->
-        {:skip, "worktree contains another registered worktree"}
-
-      candidate.locked? ->
-        {:skip, "worktree is locked"}
-
-      not match?({:ok, %File.Stat{type: :directory}}, File.lstat(candidate.path)) ->
-        {:skip, "worktree directory '#{candidate.path}' does not exist or is not a directory"}
-
-      candidate.prunable? ->
-        {:skip, "worktree registration is stale"}
-
-      merged != :all and not MapSet.member?(merged, "refs/heads/#{candidate.branch}") ->
-        {:skip, "branch is not merged into HEAD; use --force to bypass branch merge protection"}
-
-      true ->
-        with :ok <- check_worktree_status(candidate, prune_ignored?) do
-          check_submodule_protection(candidate)
+          _ ->
+            directories
         end
+
+      collect_directory_ancestors(Path.dirname(path), {MapSet.put(seen, path), directories})
     end
   end
 
-  defp path_contains?(worktree_path, path) do
-    relative = Path.relative_to(Path.expand(path), Path.expand(worktree_path))
+  defp directory_id(%File.Stat{major_device: major, minor_device: minor, inode: inode}) do
+    {major, minor, inode}
+  end
 
-    relative == "." or
-      (Path.type(relative) == :relative and relative != ".." and
-         not String.starts_with?(relative, "../"))
+  defp check_prune_candidate(candidate, protected, merged, prune_ignored?) do
+    with {:ok, %File.Stat{type: :directory} = directory} <- File.lstat(candidate.path) do
+      id = directory_id(directory)
+
+      cond do
+        MapSet.member?(protected.current, id) ->
+          {:skip, "the current directory is inside this worktree"}
+
+        MapSet.member?(protected.registered_parents, id) ->
+          {:skip, "worktree contains another registered worktree"}
+
+        candidate.locked? ->
+          {:skip, "worktree is locked"}
+
+        candidate.prunable? ->
+          {:skip, "worktree registration is stale"}
+
+        merged != :all and not MapSet.member?(merged, "refs/heads/#{candidate.branch}") ->
+          {:skip, "branch is not merged into HEAD; use --force to bypass branch merge protection"}
+
+        true ->
+          with :ok <- check_worktree_status(candidate, prune_ignored?) do
+            check_submodule_protection(candidate)
+          end
+      end
+    else
+      _ ->
+        {:skip, "worktree directory '#{candidate.path}' does not exist or is not a directory"}
+    end
   end
 
   defp check_worktree_status(candidate, prune_ignored?) do
@@ -624,12 +643,13 @@ defmodule GitWork.Commands.Sync do
   defp check_submodule_protection(candidate) do
     with {:ok, modules} <- Git.cmd(["rev-parse", "--git-path", "modules"], cd: candidate.path),
          false <- File.dir?(Path.expand(modules, candidate.path)),
-         {:ok, status} <- Git.cmd(["submodule", "status"], cd: candidate.path) do
-      if status |> String.split("\n", trim: true) |> Enum.all?(&String.starts_with?(&1, "-")) do
-        :ok
-      else
-        {:skip, "worktree has initialized submodules"}
-      end
+         {:ok, index} <- Git.cmd(["ls-files", "--stage", "-z"], cd: candidate.path) do
+      populated? =
+        ~r/(?:\A|(?<=\x00))160000 [^\x00\t]+\t([^\x00]+)/
+        |> Regex.scan(index, capture: :all_but_first)
+        |> Enum.any?(fn [path] -> File.exists?(Path.join([candidate.path, path, ".git"])) end)
+
+      if populated?, do: {:skip, "worktree has initialized submodules"}, else: :ok
     else
       true ->
         {:skip, "worktree has submodule metadata"}

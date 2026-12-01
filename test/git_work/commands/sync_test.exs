@@ -178,12 +178,16 @@ defmodule GitWork.Commands.SyncTest do
   end
 
   test "preserves nested worktrees and populated submodules", %{tmp: tmp} do
-    branches = ["a-outer", "b-submodule", "z-eligible"]
+    branches = ["a-outer", "b-submodule", "c-old-submodule", "z-eligible"]
     {project, bare} = stale_worktrees(tmp, branches, branches)
     outer = Path.join(project, "a-outer")
-    nested = Path.join(outer, "ignored-container/nested")
+    outer_alias = Path.join(project, "A-OUTER")
+    nested_outer = if File.dir?(outer_alias), do: outer_alias, else: outer
+    nested = Path.join(nested_outer, "ignored-container/nested")
     submodule_checkout = Path.join(project, "b-submodule")
     submodule = Path.join(submodule_checkout, "dependency")
+    old_checkout = Path.join(project, "c-old-submodule")
+    old_submodule = Path.join(old_checkout, "dependency")
 
     File.write!(Path.join(bare, "info/exclude"), "ignored-container/\n")
     File.mkdir_p!(Path.dirname(nested))
@@ -215,12 +219,61 @@ defmodule GitWork.Commands.SyncTest do
         cd: submodule_checkout
       )
 
+    {_, 0} = System.cmd("git", ["clone", dependency_repo, old_submodule])
+    {old_head, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: old_submodule)
+    old_oid = String.trim(old_head)
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        ["config", "-f", ".gitmodules", "submodule.old-dependency.path", "dependency"],
+        cd: old_checkout
+      )
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        ["config", "-f", ".gitmodules", "submodule.old-dependency.url", dependency_repo],
+        cd: old_checkout
+      )
+
+    {_, 0} =
+      System.cmd("git", ["config", "submodule.old-dependency.active", "false"], cd: old_checkout)
+
+    {_, 0} = System.cmd("git", ["add", ".gitmodules"], cd: old_checkout)
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        ["update-index", "--add", "--cacheinfo", "160000,#{old_oid},dependency"],
+        cd: old_checkout
+      )
+
+    {_, 0} =
+      System.cmd(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@test.com",
+          "commit",
+          "-m",
+          "add old-form submodule"
+        ],
+        cd: old_checkout
+      )
+
+    assert File.dir?(Path.join(old_submodule, ".git"))
+    refute File.exists?(Path.join(bare, "modules/old-dependency"))
+
     assert File.read!(Path.join(submodule, "README.md")) == "# Test\n"
     assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: outer)
     assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: submodule_checkout)
+    assert {"", 0} = System.cmd("git", ["status", "--porcelain"], cd: old_checkout)
 
     protected_refs =
-      for branch <- ["a-outer", "b-submodule", "nested"], into: %{} do
+      for branch <- ["a-outer", "b-submodule", "c-old-submodule", "nested"], into: %{} do
         {oid, 0} = System.cmd("git", ["rev-parse", "refs/heads/#{branch}"], cd: bare)
         {branch, oid}
       end
@@ -232,6 +285,7 @@ defmodule GitWork.Commands.SyncTest do
 
     assert_skip(preview, "a-outer", "another registered worktree")
     assert_skip(preview, "b-submodule", "submodule")
+    assert_skip(preview, "c-old-submodule", "submodule")
     [_, candidates] = String.split(preview, "would prune:", parts: 2)
     candidate_lines = Enum.filter(String.split(candidates, "\n"), &String.contains?(&1, " -> "))
     assert length(candidate_lines) == 1
@@ -244,6 +298,8 @@ defmodule GitWork.Commands.SyncTest do
 
     assert File.read!(Path.join(nested, "README.md")) == "nested user work\n"
     assert File.read!(Path.join(submodule, "README.md")) == "# Test\n"
+    assert File.read!(Path.join(old_submodule, "README.md")) == "# Test\n"
+    assert {^old_head, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: old_submodule)
 
     warnings =
       capture_io(:stderr, fn ->
@@ -252,9 +308,13 @@ defmodule GitWork.Commands.SyncTest do
 
     assert_skip(warnings, "a-outer", "another registered worktree")
     assert_skip(warnings, "b-submodule", "submodule")
+    assert_skip(warnings, "c-old-submodule", "submodule")
     assert File.dir?(outer)
     assert File.read!(Path.join(nested, "README.md")) == "nested user work\n"
     assert File.read!(Path.join(submodule, "README.md")) == "# Test\n"
+    assert File.read!(Path.join(old_submodule, "README.md")) == "# Test\n"
+    assert File.dir?(Path.join(old_submodule, ".git"))
+    assert {^old_head, 0} = System.cmd("git", ["rev-parse", "HEAD"], cd: old_submodule)
     refute File.exists?(Path.join(project, "z-eligible"))
     assert_branch(bare, "z-eligible", false)
 
