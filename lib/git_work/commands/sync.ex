@@ -646,8 +646,28 @@ defmodule GitWork.Commands.Sync do
   # the filesystem independently before allowing recursive worktree removal.
   defp scan_nested_directories(path) do
     case :file.list_dir_all(path) do
-      {:ok, entries} -> Enum.find_value(entries, &nested_directory_protection(path, &1))
-      {:error, reason} -> "cannot inspect worktree directory '#{path}': #{reason}"
+      {:ok, entries} ->
+        bare_repository_protection(path) ||
+          Enum.find_value(entries, &nested_directory_protection(path, &1))
+
+      {:error, reason} ->
+        "cannot inspect worktree directory '#{path}': #{reason}"
+    end
+  end
+
+  defp bare_repository_protection(path) do
+    case File.lstat(Path.join(path, "HEAD")) do
+      {:ok, _} ->
+        case Git.cmd(["rev-parse", "--resolve-git-dir", path]) do
+          {:ok, _} -> "worktree contains a nested bare Git repository"
+          {:error, _} -> nil
+        end
+
+      {:error, :enoent} ->
+        nil
+
+      {:error, reason} ->
+        "cannot inspect Git metadata in '#{path}': #{reason}"
     end
   end
 
