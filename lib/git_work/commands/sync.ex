@@ -5,37 +5,43 @@ defmodule GitWork.Commands.Sync do
 
   alias GitWork.{Git, Output, Project}
 
-  @usage "usage: git-work sync [--dry-run] [--force]"
-  @accepted_arguments ["--dry-run", "-n", "--force", "-f"]
+  @usage "usage: git-work sync [--dry-run] [--force] [--prune-ignored]"
+  @accepted_arguments ~w(--dry-run -n --force -f --prune-ignored)
   @navigation_keys ["git-work.current-worktree", "git-work.last-worktree"]
 
   def help do
     """
-    usage: git-work sync [--dry-run] [--force]
+    #{@usage}
 
     Fetch from remote and prune stale worktrees.
 
     Runs 'git fetch --all --prune', then removes any local worktrees whose
     remote tracking branch no longer exists. The HEAD branch is never pruned.
+    Protected worktrees are reported and skipped without blocking other removals.
 
     Options:
-      -n, --dry-run    Show what would be pruned without removing
-      -f, --force      Use 'git branch -D' for branches with unmerged changes
+      -n, --dry-run     Show what would be pruned without removing
+      -f, --force       Allow deletion of branches not merged into HEAD
+      --prune-ignored   Allow removal of ignored files with stale worktrees
 
     Examples:
       git-work sync              # fetch and prune stale worktrees
       git-work sync --dry-run    # preview what would be pruned
       git-work sync --force      # force-delete unmerged branches too
+      git-work sync --prune-ignored  # remove stale worktrees with only ignored files
     """
   end
 
   def run(args, _format) when is_list(args) do
     if Enum.all?(args, &(&1 in @accepted_arguments)) do
-      dry_run? = "--dry-run" in args or "-n" in args
-      force? = "--force" in args or "-f" in args
+      opts = %{
+        dry_run?: "--dry-run" in args or "-n" in args,
+        force?: "--force" in args or "-f" in args,
+        prune_ignored?: "--prune-ignored" in args
+      }
 
       with {:ok, root} <- Project.find_root() do
-        do_sync(root, dry_run?, force?)
+        do_sync(root, opts)
       end
     else
       {:error, @usage}
@@ -44,12 +50,12 @@ defmodule GitWork.Commands.Sync do
 
   def run(_args, _format), do: {:error, @usage}
 
-  defp do_sync(root, dry_run?, force?) do
+  defp do_sync(root, opts) do
     bare_dir = Project.bare_path(root)
 
     Output.notify(:info, "fetching...")
 
-    with :ok <- fetch_remotes(bare_dir, dry_run?),
+    with :ok <- fetch_remotes(bare_dir, opts.dry_run?),
          {:ok, head_branch} <- Project.head_branch(root),
          {:ok, worktrees} <- registered_worktrees(bare_dir),
          {:ok, tracked_worktrees} <-
@@ -57,8 +63,9 @@ defmodule GitWork.Commands.Sync do
              bare_dir,
              eligible_worktrees(worktrees, root, head_branch)
            ),
-         {:ok, stale} <- stale_worktrees(bare_dir, tracked_worktrees, dry_run?) do
-      finish_sync(root, bare_dir, stale, dry_run?, force?)
+         {:ok, stale} <- stale_worktrees(bare_dir, tracked_worktrees, opts.dry_run?),
+         {:ok, candidates} <- prunable_worktrees(bare_dir, stale, worktrees, root, opts) do
+      finish_sync(bare_dir, candidates, opts)
     end
   end
 
@@ -76,27 +83,23 @@ defmodule GitWork.Commands.Sync do
     end
   end
 
-  defp finish_sync(_root, _bare_dir, [], _dry_run?, _force?) do
+  defp finish_sync(_bare_dir, [], _opts) do
     Output.notify(:info, "nothing to prune")
     {:ok, ""}
   end
 
-  defp finish_sync(_root, bare_dir, stale, true, force?) do
-    with :ok <- preflight_stale_worktrees(bare_dir, stale, force?) do
-      Output.notify(:info, "would prune:")
+  defp finish_sync(_bare_dir, candidates, %{dry_run?: true}) do
+    Output.notify(:info, "would prune:")
 
-      Enum.each(stale, fn candidate ->
-        Output.notify(:info, "  #{candidate.branch} -> #{candidate.upstream_ref}")
-      end)
+    Enum.each(candidates, fn candidate ->
+      Output.notify(:info, "  #{candidate.branch} -> #{candidate.upstream_ref}")
+    end)
 
-      {:ok, ""}
-    end
+    {:ok, ""}
   end
 
-  defp finish_sync(root, bare_dir, stale, false, force?) do
-    with :ok <- preflight_stale_worktrees(bare_dir, stale, force?) do
-      prune_worktrees(root, bare_dir, stale, force?)
-    end
+  defp finish_sync(bare_dir, candidates, opts) do
+    prune_worktrees(bare_dir, candidates, opts.force?)
   end
 
   defp registered_worktrees(bare_dir) do
@@ -518,107 +521,221 @@ defmodule GitWork.Commands.Sync do
     end)
   end
 
-  defp preflight_stale_worktrees(bare_dir, stale, force?) do
-    with :ok <- ensure_cwd_outside_candidates(stale),
-         :ok <- ensure_candidates_clean(stale),
-         :ok <- ensure_candidates_merged(bare_dir, stale, force?) do
-      :ok
+  defp prunable_worktrees(_bare_dir, [], _worktrees, _root, _opts), do: {:ok, []}
+
+  defp prunable_worktrees(bare_dir, stale, worktrees, root, opts) do
+    with {:ok, merged} <- merged_refs(bare_dir, opts.force?) do
+      protected = protected_directories(worktrees, root)
+
+      stale
+      |> Enum.reduce_while({:ok, []}, fn candidate, {:ok, prunable} ->
+        case check_prune_candidate(candidate, protected, merged, opts.prune_ignored?) do
+          :ok ->
+            {:cont, {:ok, [candidate | prunable]}}
+
+          {:skip, reason} ->
+            Output.notify(:warning, "skipping '#{candidate.branch}': #{reason}")
+            {:cont, {:ok, prunable}}
+
+          {:error, _} = error ->
+            {:halt, error}
+        end
+      end)
+      |> case do
+        {:ok, prunable} -> {:ok, Enum.reverse(prunable)}
+        {:error, _} = error -> error
+      end
     end
   end
 
-  defp ensure_cwd_outside_candidates(stale) do
-    cwd = File.cwd!()
-    inside = Enum.filter(stale, &path_contains?(&1.path, cwd))
+  # Git can record different spellings of the same directory on a
+  # case-insensitive filesystem. Compare the directories, not their names.
+  defp protected_directories(worktrees, root) do
+    initial = {MapSet.new([root]), MapSet.new()}
+    {_, current} = collect_directory_ancestors(File.cwd!(), initial)
 
-    case inside do
-      [] ->
-        :ok
+    {_, registered_parents} =
+      Enum.reduce(worktrees, initial, fn worktree, acc ->
+        collect_directory_ancestors(Path.dirname(worktree.path), acc)
+      end)
 
-      candidates ->
-        names = Enum.map_join(candidates, ", ", &"'#{&1.dir_name}'")
-        {:error, "refusing to prune while the current directory is inside #{names}"}
+    %{current: current, registered_parents: registered_parents}
+  end
+
+  defp collect_directory_ancestors(path, {seen, directories} = acc) do
+    if MapSet.member?(seen, path) do
+      acc
+    else
+      directories =
+        case File.stat(path) do
+          {:ok, %File.Stat{type: :directory} = directory} ->
+            MapSet.put(directories, directory_id(directory))
+
+          _ ->
+            directories
+        end
+
+      collect_directory_ancestors(Path.dirname(path), {MapSet.put(seen, path), directories})
     end
   end
 
-  defp path_contains?(worktree_path, path) do
-    relative = Path.relative_to(Path.expand(path), Path.expand(worktree_path))
-
-    relative == "." or
-      (Path.type(relative) == :relative and relative != ".." and
-         not String.starts_with?(relative, "../"))
+  defp directory_id(%File.Stat{major_device: major, minor_device: minor, inode: inode}) do
+    {major, minor, inode}
   end
 
-  defp ensure_candidates_clean(stale) do
-    Enum.reduce_while(stale, :ok, fn candidate, :ok ->
+  defp check_prune_candidate(candidate, protected, merged, prune_ignored?) do
+    with {:ok, %File.Stat{type: :directory} = directory} <- File.lstat(candidate.path) do
+      id = directory_id(directory)
+
       cond do
-        not File.exists?(candidate.path) or
-            not match?({:ok, %File.Stat{type: :directory}}, File.lstat(candidate.path)) ->
-          {:halt,
-           {:error,
-            "refusing to prune '#{candidate.branch}': worktree directory " <>
-              "'#{candidate.path}' does not exist"}}
+        MapSet.member?(protected.current, id) ->
+          {:skip, "the current directory is inside this worktree"}
+
+        MapSet.member?(protected.registered_parents, id) ->
+          {:skip, "worktree contains another registered worktree"}
+
+        candidate.locked? ->
+          {:skip, "worktree is locked"}
+
+        candidate.prunable? ->
+          {:skip, "worktree registration is stale"}
+
+        merged != :all and not MapSet.member?(merged, "refs/heads/#{candidate.branch}") ->
+          {:skip, "branch is not merged into HEAD; use --force to bypass branch merge protection"}
 
         true ->
-          case Git.cmd(
-                 [
-                   "status",
-                   "--porcelain=v1",
-                   "--untracked-files=all",
-                   "--ignored=matching",
-                   "--ignore-submodules=none"
-                 ],
-                 cd: candidate.path
-               ) do
-            {:ok, ""} ->
-              {:cont, :ok}
-
-            {:ok, _changes} ->
-              {:halt,
-               {:error,
-                "refusing to prune '#{candidate.branch}': worktree has staged, " <>
-                  "unstaged, or untracked changes"}}
-
-            {:error, msg} ->
-              {:halt,
-               {:error, git_error("failed to inspect worktree '#{candidate.branch}'", msg)}}
+          with :ok <- check_worktree_status(candidate, prune_ignored?),
+               :ok <- check_submodule_protection(candidate) do
+            case scan_nested_directories(candidate.path) do
+              nil -> :ok
+              reason -> {:skip, reason}
+            end
           end
       end
-    end)
+    else
+      _ ->
+        {:skip, "worktree directory '#{candidate.path}' does not exist or is not a directory"}
+    end
   end
 
-  defp ensure_candidates_merged(_bare_dir, _stale, true), do: :ok
+  defp check_worktree_status(candidate, prune_ignored?) do
+    ignored = if prune_ignored?, do: "--ignored=no", else: "--ignored=matching"
 
-  defp ensure_candidates_merged(bare_dir, stale, false) do
+    args = [
+      "status",
+      "--porcelain=v1",
+      "--untracked-files=all",
+      ignored,
+      "--ignore-submodules=none"
+    ]
+
+    case Git.cmd(args, cd: candidate.path) do
+      {:ok, ""} ->
+        :ok
+
+      {:ok, _changes} ->
+        reason = "worktree has staged, unstaged, or untracked changes"
+        {:skip, if(prune_ignored?, do: reason, else: reason <> " or ignored files")}
+
+      {:error, msg} ->
+        {:error, git_error("failed to inspect worktree '#{candidate.branch}'", msg)}
+    end
+  end
+
+  # Git omits nested .git entries from status, even under tracked paths. Check
+  # the filesystem independently before allowing recursive worktree removal.
+  defp scan_nested_directories(path) do
+    case :file.list_dir_all(path) do
+      {:ok, entries} ->
+        bare_repository_protection(path) ||
+          Enum.find_value(entries, &nested_directory_protection(path, &1))
+
+      {:error, reason} ->
+        "cannot inspect worktree directory '#{path}': #{reason}"
+    end
+  end
+
+  defp bare_repository_protection(path) do
+    case File.lstat(Path.join(path, "HEAD")) do
+      {:ok, %File.Stat{type: type}} when type in [:regular, :symlink] ->
+        case Git.cmd(["rev-parse", "--resolve-git-dir", path]) do
+          {:ok, _} -> "worktree contains a nested bare Git repository"
+          {:error, _} -> nil
+        end
+
+      {:ok, _} ->
+        "cannot inspect Git metadata in '#{path}': HEAD is not a regular file or symlink"
+
+      {:error, :enoent} ->
+        nil
+
+      {:error, reason} ->
+        "cannot inspect Git metadata in '#{path}': #{reason}"
+    end
+  end
+
+  defp nested_directory_protection(_parent, ~c".git"), do: nil
+
+  defp nested_directory_protection(parent, name) when is_binary(name) do
+    "cannot safely inspect '#{parent}': raw filename"
+  end
+
+  defp nested_directory_protection(parent, name) do
+    path = :filename.join(parent, name)
+
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} ->
+        case File.lstat(Path.join(path, ".git")) do
+          {:ok, _} -> "worktree contains a nested Git repository or worktree"
+          {:error, :enoent} -> scan_nested_directories(path)
+          {:error, reason} -> "cannot inspect Git metadata in '#{path}': #{reason}"
+        end
+
+      {:ok, _} ->
+        nil
+
+      {:error, reason} ->
+        "cannot inspect worktree path '#{path}': #{reason}"
+    end
+  end
+
+  # Unforced `git worktree remove` also refuses populated submodules, even
+  # when `git status` is clean. Apply the same protection in the dry run.
+  defp check_submodule_protection(candidate) do
+    with {:ok, modules} <- Git.cmd(["rev-parse", "--git-path", "modules"], cd: candidate.path),
+         false <- File.dir?(Path.expand(modules, candidate.path)),
+         {:ok, index} <- Git.cmd(["ls-files", "--stage", "-z"], cd: candidate.path) do
+      populated? =
+        ~r/(?:\A|(?<=\x00))160000 [^\x00\t]+\t([^\x00]+)/
+        |> Regex.scan(index, capture: :all_but_first)
+        |> Enum.any?(fn [path] -> File.exists?(Path.join([candidate.path, path, ".git"])) end)
+
+      if populated?, do: {:skip, "worktree has initialized submodules"}, else: :ok
+    else
+      true ->
+        {:skip, "worktree has submodule metadata"}
+
+      {:error, msg} ->
+        {:error, git_error("failed to inspect submodules in '#{candidate.branch}'", msg)}
+    end
+  end
+
+  defp merged_refs(_bare_dir, true), do: {:ok, :all}
+
+  defp merged_refs(bare_dir, false) do
     case Git.cmd(
            ["for-each-ref", "--merged=HEAD", "--format=%(refname)", "refs/heads"],
            cd: bare_dir
          ) do
       {:ok, output} ->
-        merged_refs = output |> String.split("\n", trim: true) |> MapSet.new()
-
-        unmerged =
-          Enum.reject(stale, fn candidate ->
-            MapSet.member?(merged_refs, "refs/heads/#{candidate.branch}")
-          end)
-
-        case unmerged do
-          [] ->
-            :ok
-
-          candidates ->
-            branches = Enum.map_join(candidates, ", ", &"'#{&1.branch}'")
-
-            {:error,
-             "refusing to prune unmerged branches #{branches}; use --force to bypass " <>
-               "branch merge protection"}
-        end
+        {:ok, output |> String.split("\n", trim: true) |> MapSet.new()}
 
       {:error, msg} ->
         {:error, git_error("failed to check whether stale branches are merged", msg)}
     end
   end
 
-  defp prune_worktrees(_root, bare_dir, stale, force?) do
+  defp prune_worktrees(bare_dir, stale, force?) do
     {successful, removed_names, action_error} = remove_candidates(bare_dir, stale, force?)
     config_errors = clear_removed_navigation_config(bare_dir, removed_names)
 

@@ -130,7 +130,7 @@ defmodule GitWork.CLI do
         init [--force]              Convert current repo to worktree-based layout
         checkout (co) <branch>      Switch to branch worktree (fuzzy match supported)
         rm [--force] [--yes] <branch>  Remove a worktree and its branch
-        sync (s) [--dry-run]        Fetch and prune stale worktrees
+        sync (s)                   Fetch and prune stale worktrees
         list (ls)                   List all worktrees
 
       Global options:
